@@ -1,4 +1,4 @@
-use std::{borrow::Cow, io::{BufRead, Read}, sync::{Arc, atomic::Ordering}, time::{Duration, Instant, SystemTime}};
+use std::{borrow::Cow, collections::HashSet, io::{BufRead, Read}, sync::{Arc, atomic::Ordering}, time::{Duration, Instant, SystemTime}};
 
 use auth::{credentials::AccountCredentials, models::MinecraftAccessToken, secret::PlatformSecretStorage};
 use bridge::{
@@ -347,7 +347,11 @@ impl BackendState {
                     return;
                 };
 
-                let mut cannot_modify_while_running = false;
+                let original_mods_dir = instance.frozen_mods_folder.then(|| instance.root_path.join("original_mods"));
+                let mods_dir = instance.content_state[ContentFolder::Mods].path.clone();
+
+                let mut mods_changed = false;
+                let mut other_changed_folders = HashSet::new();
 
                 for mod_id in mod_ids {
                     if let Some((instance_mod, folder)) = instance.try_get_content(mod_id) {
@@ -355,24 +359,41 @@ impl BackendState {
                             continue;
                         }
 
-                        if folder == ContentFolder::Mods && !instance.processes.is_empty() {
-                            cannot_modify_while_running = true;
-                            continue;
-                        }
-
-                        let mut new_path = instance_mod.path.to_path_buf();
+                        let current_path = if folder == ContentFolder::Mods {
+                            if let Some(ref orig) = original_mods_dir {
+                                if let Ok(rel) = instance_mod.path.strip_prefix(&mods_dir) {
+                                    orig.join(rel)
+                                } else {
+                                    instance_mod.path.to_path_buf()
+                                }
+                            } else {
+                                instance_mod.path.to_path_buf()
+                            }
+                        } else {
+                            instance_mod.path.to_path_buf()
+                        };
+                        let mut new_path = current_path.clone();
                         if instance_mod.enabled {
                             new_path.add_extension("disabled");
                         } else {
                             new_path.set_extension("");
                         };
 
-                        let _ = std::fs::rename(&instance_mod.path, new_path);
+                        if std::fs::rename(&current_path, new_path).is_ok() {
+                            if folder == ContentFolder::Mods {
+                                mods_changed = true;
+                            } else {
+                                other_changed_folders.insert(folder);
+                            }
+                        }
                     }
                 }
 
-                if cannot_modify_while_running {
-                    self.send.send_warning("Cannot modify mods folder while instance is running");
+                if mods_changed {
+                    instance.mark_content_dirty(self, ContentFolder::Mods, FolderChanges::all_dirty(), true);
+                }
+                for folder in other_changed_folders {
+                    instance.mark_content_dirty(self, folder, FolderChanges::all_dirty(), true);
                 }
             },
             MessageToBackend::SetContentChildEnabled { id, content_id: mod_id, child_id, child_name, child_filename, disabled_default, enabled } => {
@@ -380,14 +401,26 @@ impl BackendState {
                 if let Some(instance) = instance_state.instances.get_mut(id)
                     && let Some((instance_mod, folder)) = instance.try_get_content(mod_id)
                 {
-                    let Some(aux_path) = crate::fs::pandora_aux_path_for_content(instance_mod) else {
-                        return;
+                    let aux_path = if folder == ContentFolder::Mods && instance.frozen_mods_folder {
+                        let mods_dir = &instance.content_state[ContentFolder::Mods].path;
+                        let original_mods_dir = instance.root_path.join("original_mods");
+                        let remapped_mod_path = instance_mod.path
+                            .strip_prefix(mods_dir)
+                            .ok()
+                            .map(|rel| original_mods_dir.join(rel))
+                            .map(std::sync::Arc::from)
+                            .unwrap_or_else(|| instance_mod.path.clone());
+
+                        let mut remapped = instance_mod.clone();
+                        remapped.path = remapped_mod_path;
+                        crate::fs::pandora_aux_path_for_content(&remapped)
+                    } else {
+                        crate::fs::pandora_aux_path_for_content(instance_mod)
                     };
 
-                    if folder == ContentFolder::Mods && !instance.processes.is_empty() {
-                        self.send.send_warning("Cannot modify mods folder while instance is running");
+                    let Some(aux_path) = aux_path else {
                         return;
-                    }
+                    };
 
                     let mut aux: AuxiliaryContentMeta = crate::fs::read_json(&aux_path).unwrap_or_default();
 
@@ -546,7 +579,11 @@ impl BackendState {
                     return;
                 };
 
-                let mut cannot_modify_while_running = false;
+                let original_mods_dir = instance.frozen_mods_folder.then(|| instance.root_path.join("original_mods"));
+                let mods_dir = instance.content_state[ContentFolder::Mods].path.clone();
+
+                let mut mods_changed = false;
+                let mut other_changed_folders = HashSet::new();
 
                 for mod_id in mod_ids {
                     let Some((instance_mod, folder)) = instance.try_get_content(mod_id) else {
@@ -554,20 +591,42 @@ impl BackendState {
                         continue;
                     };
 
-                    if folder == ContentFolder::Mods && !instance.processes.is_empty() {
-                        cannot_modify_while_running = true;
-                        continue;
+                    let (mod_path, aux_path) = if folder == ContentFolder::Mods {
+                        if let Some(ref orig) = original_mods_dir {
+                            if let Ok(rel) = instance_mod.path.strip_prefix(&mods_dir) {
+                                let remapped: std::sync::Arc<std::path::Path> = orig.join(rel).into();
+                                let mut remapped_summary = instance_mod.clone();
+                                remapped_summary.path = remapped.clone();
+                                let aux = crate::fs::pandora_aux_path_for_content(&remapped_summary);
+                                (remapped, aux)
+                            } else {
+                                (instance_mod.path.clone(), crate::fs::pandora_aux_path_for_content(instance_mod))
+                            }
+                        } else {
+                            (instance_mod.path.clone(), crate::fs::pandora_aux_path_for_content(instance_mod))
+                        }
+                    } else {
+                        (instance_mod.path.clone(), crate::fs::pandora_aux_path_for_content(instance_mod))
+                    };
+
+                    _ = std::fs::remove_file(&mod_path);
+
+                    if let Some(aux_path) = aux_path {
+                        _ = std::fs::remove_file(aux_path);
                     }
 
-                    _ = std::fs::remove_file(&instance_mod.path);
-
-                    if let Some(aux_path) = crate::fs::pandora_aux_path_for_content(&instance_mod) {
-                        _ = std::fs::remove_file(aux_path);
+                    if folder == ContentFolder::Mods {
+                        mods_changed = true;
+                    } else {
+                        other_changed_folders.insert(folder);
                     }
                 }
 
-                if cannot_modify_while_running {
-                    self.send.send_warning("Cannot modify mods folder while instance is running");
+                if mods_changed {
+                    instance.mark_content_dirty(self, ContentFolder::Mods, FolderChanges::all_dirty(), true);
+                }
+                for folder in other_changed_folders {
+                    instance.mark_content_dirty(self, folder, FolderChanges::all_dirty(), true);
                 }
             },
             MessageToBackend::UpdateCheck { instance: id, modal_action } => {
@@ -811,129 +870,130 @@ impl BackendState {
                 tracker.set_finished(ProgressTrackerFinishType::Normal);
                 modal_action.set_finished();
             },
-            MessageToBackend::UpdateContent { instance: id, content_id: mod_id, modal_action } => {
-                let content_install = if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
+            MessageToBackend::UpdateContent { instance: id, content_ids, modal_action } => {
+                let content_installs = if let Some(instance) = self.instance_state.write().instances.get_mut(id) {
                     let configuration = instance.configuration.get();
                     let (loader, minecraft_version) = (configuration.loader, configuration.minecraft_version);
-                    let Some((mod_summary, _)) = instance.try_get_content(mod_id) else {
-                        self.send.send_error("Can't update mod in instance, unknown mod id");
-                        modal_action.set_finished();
-                        return;
-                    };
+                    let updates = self.mod_metadata_manager.updates.read();
+                    let mut content_installs = Vec::with_capacity(content_ids.len());
 
-                    let Some(update_info) = self.mod_metadata_manager.updates.read().get(&ContentUpdateKey {
-                        hash: mod_summary.content_summary.hash,
-                        loader: loader,
-                        version: minecraft_version
-                    }).cloned() else {
-                        self.send.send_error("Can't update mod in instance, missing update action");
-                        modal_action.set_finished();
-                        return;
-                    };
+                    for content_id in content_ids {
+                        let Some((mod_summary, _)) = instance.try_get_content(content_id) else {
+                            self.send.send_error("Can't update mod in instance, unknown mod id");
+                            continue;
+                        };
 
-                    match update_info {
-                        ContentUpdateAction::ErrorNotFound => {
-                            self.send.send_error("Can't update mod in instance, 404 not found");
-                            modal_action.set_finished();
-                            return;
-                        },
-                        ContentUpdateAction::ErrorInvalidHash => {
-                            self.send.send_error("Can't update mod in instance, returned invalid hash");
-                            modal_action.set_finished();
-                            return;
-                        },
-                        ContentUpdateAction::AlreadyUpToDate => {
-                            self.send.send_error("Can't update mod in instance, already up-to-date");
-                            modal_action.set_finished();
-                            return;
-                        },
-                        ContentUpdateAction::ManualInstall => {
-                            self.send.send_error("Can't update mod in instance, mod was manually installed");
-                            modal_action.set_finished();
-                            return;
-                        },
-                        ContentUpdateAction::Modrinth { file, project_id } => {
-                            let mut path = mod_summary.path.with_file_name(&*file.filename);
-                            if !mod_summary.enabled {
-                                path.add_extension("disabled");
-                            }
+                        let Some(update_info) = updates.get(&ContentUpdateKey {
+                            hash: mod_summary.content_summary.hash,
+                            loader,
+                            version: minecraft_version,
+                        }).cloned() else {
+                            self.send.send_error("Can't update mod in instance, missing update action");
+                            continue;
+                        };
 
-                            let mut hash = [0u8; 20];
-                            let Ok(_) = hex::decode_to_slice(&*file.hashes.sha1, &mut hash) else {
-                                log::warn!("File {} has invalid sha1: {}", file.filename, file.hashes.sha1);
-                                return;
-                            };
+                        match update_info {
+                            ContentUpdateAction::ErrorNotFound => {
+                                self.send.send_error("Can't update mod in instance, 404 not found");
+                                continue;
+                            },
+                            ContentUpdateAction::ErrorInvalidHash => {
+                                self.send.send_error("Can't update mod in instance, returned invalid hash");
+                                continue;
+                            },
+                            ContentUpdateAction::AlreadyUpToDate => {
+                                self.send.send_error("Can't update mod in instance, already up-to-date");
+                                continue;
+                            },
+                            ContentUpdateAction::ManualInstall => {
+                                self.send.send_error("Can't update mod in instance, mod was manually installed");
+                                continue;
+                            },
+                            ContentUpdateAction::Modrinth { file, project_id } => {
+                                let mut path = mod_summary.path.with_file_name(&*file.filename);
+                                if !mod_summary.enabled {
+                                    path.add_extension("disabled");
+                                }
 
-                            debug_assert!(path.is_absolute());
-                            ContentInstall {
-                                target: InstallTarget::Instance(id),
-                                loader,
-                                minecraft_version,
-                                files: [ContentInstallFile {
-                                    replace_old: Some(mod_summary.path.clone()),
-                                    path: bridge::install::ContentInstallPath::Raw(path.into()),
-                                    download: ContentDownload::Url {
-                                        url: file.url.clone(),
-                                        sha1: hash,
-                                        size: file.size,
-                                    },
-                                    content_source: ContentSource::ModrinthProject { project_id },
-                                    reason: ContentInstallReason::Update,
-                                }].into(),
-                            }
-                        },
-                        ContentUpdateAction::Curseforge { file, project_id } => {
-                            let mut path = mod_summary.path.with_file_name(&*file.file_name);
-                            if !mod_summary.enabled {
-                                path.add_extension("disabled");
-                            }
-                            debug_assert!(path.is_absolute());
+                                let mut hash = [0u8; 20];
+                                let Ok(_) = hex::decode_to_slice(&*file.hashes.sha1, &mut hash) else {
+                                    log::warn!("File {} has invalid sha1: {}", file.filename, file.hashes.sha1);
+                                    continue;
+                                };
 
-                            let sha1 = file.hashes.iter()
-                                .find(|hash| hash.algo == 1).map(|hash| &hash.value);
-                            let Some(sha1) = sha1 else {
-                                self.send.send_error("Can't update mod in instance, missing sha1 hash");
-                                modal_action.set_finished();
-                                return;
-                            };
+                                debug_assert!(path.is_absolute());
+                                content_installs.push(ContentInstall {
+                                    target: InstallTarget::Instance(id),
+                                    loader,
+                                    minecraft_version,
+                                    files: [ContentInstallFile {
+                                        replace_old: Some(mod_summary.path.clone()),
+                                        path: ContentInstallPath::Raw(path.into()),
+                                        download: ContentDownload::Url {
+                                            url: file.url.clone(),
+                                            sha1: hash,
+                                            size: file.size,
+                                        },
+                                        content_source: ContentSource::ModrinthProject { project_id },
+                                        reason: ContentInstallReason::Update,
+                                    }].into(),
+                                });
+                            },
+                            ContentUpdateAction::Curseforge { file, project_id } => {
+                                let mut path = mod_summary.path.with_file_name(&*file.file_name);
+                                if !mod_summary.enabled {
+                                    path.add_extension("disabled");
+                                }
+                                debug_assert!(path.is_absolute());
 
-                            let mut hash = [0u8; 20];
-                            let Ok(_) = hex::decode_to_slice(&**sha1, &mut hash) else {
-                                log::warn!("File {} has invalid sha1: {}", file.file_name, sha1);
-                                return;
-                            };
+                                let sha1 = file.hashes.iter()
+                                    .find(|hash| hash.algo == 1).map(|hash| &hash.value);
+                                let Some(sha1) = sha1 else {
+                                    self.send.send_error("Can't update mod in instance, missing sha1 hash");
+                                    continue;
+                                };
 
-                            let Some(url) = file.download_url.clone() else {
-                                self.send.send_error("Can't update mod in instance, author has blocked third party downloads");
-                                modal_action.set_finished();
-                                return;
-                            };
+                                let mut hash = [0u8; 20];
+                                let Ok(_) = hex::decode_to_slice(&**sha1, &mut hash) else {
+                                    log::warn!("File {} has invalid sha1: {}", file.file_name, sha1);
+                                    continue;
+                                };
 
-                            ContentInstall {
-                                target: InstallTarget::Instance(id),
-                                loader,
-                                minecraft_version,
-                                files: [ContentInstallFile {
-                                    replace_old: Some(mod_summary.path.clone()),
-                                    path: bridge::install::ContentInstallPath::Raw(path.into()),
-                                    download: ContentDownload::Url {
-                                        url,
-                                        sha1: hash,
-                                        size: file.file_length as usize,
-                                    },
-                                    content_source: ContentSource::CurseforgeProject { project_id },
-                                    reason: ContentInstallReason::Update,
-                                }].into(),
-                            }
-                        },
+                                let Some(url) = file.download_url.clone() else {
+                                    self.send.send_error("Can't update mod in instance, author has blocked third party downloads");
+                                    continue;
+                                };
+
+                                content_installs.push(ContentInstall {
+                                    target: InstallTarget::Instance(id),
+                                    loader,
+                                    minecraft_version,
+                                    files: [ContentInstallFile {
+                                        replace_old: Some(mod_summary.path.clone()),
+                                        path: ContentInstallPath::Raw(path.into()),
+                                        download: ContentDownload::Url {
+                                            url,
+                                            sha1: hash,
+                                            size: file.file_length as usize,
+                                        },
+                                        content_source: ContentSource::CurseforgeProject { project_id },
+                                        reason: ContentInstallReason::Update,
+                                    }].into(),
+                                });
+                            },
+                        }
                     }
+
+                    content_installs
                 } else {
                     self.send.send_error("Can't update mod in instance, unknown instance id");
                     modal_action.set_finished();
                     return;
                 };
 
-                self.install_content(content_install, modal_action.clone()).await;
+                for content_install in content_installs {
+                    self.install_content(content_install, modal_action.clone()).await;
+                }
                 modal_action.set_finished();
                 self.send.send(MessageToFrontend::Refresh);
             },
